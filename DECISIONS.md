@@ -1,104 +1,151 @@
-# ADR-001: Event Store and Branching Architecture
+# TraceBranch — Architecture Decisions
 
-**Date:** 2026-12-18
+## ADR-001: Event-Sourced Execution History
 
-## Context
+**Status:** Accepted
 
-TraceBranch must preserve complete AI agent execution history and support deterministic branching and replay.
+### Context
 
-A run may contain multiple execution paths. When an agent forks from an earlier checkpoint, the original branch must remain unchanged, while the new branch reuses eligible historical events and creates its own future.
+TraceBranch needs to preserve complete agent execution history, support branching, and allow previous execution states to be reconstructed.
 
-The system must also preserve side-effect correctness across branches.
+Storing only the latest execution state would lose the sequence of actions and observations that led to it.
 
-## Options considered
+### Decision
 
-### Option A: Copy historical events into every new branch
+Use an **append-only event log as the source of truth**.
 
-When a branch is created, copy all events up to the fork point into the new branch.
+- Every meaningful execution occurrence is recorded as an event.
+- Current execution state is reconstructed by applying events in order.
+- Read-optimized projections are maintained separately for efficient querying and dashboard access.
+- Snapshots may be introduced later to reduce the cost of reconstructing long histories.
 
-Advantages:
+### Consequences
 
-- Simpler branch-history queries.
-- Self-contained branch histories.
-- Easier initial implementation.
+- Complete execution history is preserved.
+- Historical states can be reconstructed.
+- Projections improve read performance but are derived data, not the source of truth.
+- Event ordering, schema evolution, and durable persistence must be handled carefully.
 
-Disadvantages:
+---
 
-- Duplicates historical data.
-- Increases storage requirements as branches grow.
-- Makes shared event identity and consistency harder to manage.
+## ADR-002: Shared-Prefix Branching Through Structural Sharing
 
-### Option B: Shared immutable event history with branch references
+**Status:** Accepted
 
-Store events once. Each event references its predecessor. A branch maintains a pointer to its latest event and records its parent branch and fork point.
+### Context
 
-Advantages:
+TraceBranch must support creating alternative execution paths from an earlier point without duplicating the entire execution history.
 
-- Avoids copying shared history.
-- Preserves immutable event identity.
-- Supports nested branching.
-- Makes branch creation inexpensive.
+Copying all previous events into every new branch would create unnecessary storage duplication.
 
-Disadvantages:
+### Decision
 
-- Complete branch history requires ancestry traversal.
-- History queries are more complex.
-- Requires careful concurrency and ordering controls.
+Use **structural sharing of immutable events**.
 
-## Decision
+- A child branch references its parent branch.
+- A child branch records the exact event from which it was forked.
+- Historical events are shared rather than copied.
+- New events are appended to the child branch's independent future.
+- The original branch's history remains unchanged.
 
-Choose **Option B: Shared immutable, predecessor-linked event history with branch-specific head pointers.**
+### Branch Relationships
 
-### Initial data model
+A root branch has:
 
-1. `runs`: overall task and execution metadata.
-2. `branches`: branch ancestry, fork point, current head, status and version.
-3. `execution_events`: append-only event records containing event ID, branch ID, predecessor event ID, branch sequence, logical step number, event type and JSONB payload.
-4. `side_effect_operations`: globally tracked operation identities, idempotency keys, request hashes, external references and operation status.
+- `parent_branch_id = NULL`
+- `fork_event_id = NULL`
 
-### Branch representation
+A child branch has:
 
-- Every event references its predecessor through `parent_event_id`.
-- Every branch maintains a `head_event_id`.
-- A child branch records its `parent_branch_id` and `forked_from_event_id`.
-- A new branch initially points to the existing fork event.
-- New events are appended to the child branch without modifying shared historical events.
-- Branch histories remain independent after the fork.
+- `parent_branch_id = NOT NULL`
+- `fork_event_id = NOT NULL`
 
-### Concurrency
+A database CHECK constraint enforces this relationship.
 
-- Serialize concurrent appends to the same branch using database transactions and branch-row locking, or an equivalent optimistic concurrency mechanism.
-- Maintain unique branch-local sequence numbers.
-- Protect external side effects using operation identities and idempotency across branches.
+### Consequences
 
-### Replay eligibility
+- Shared history is stored only once.
+- Branches can develop independent execution futures.
+- Historical reconstruction requires following event ancestry.
+- Event immutability is essential for safe structural sharing.
 
-Historical events are not automatically considered safe to reuse.
+---
 
-- Successful READ results may be reused subject to freshness and validity checks.
-- Failed operations are not treated as successful results.
-- Committed WRITEs must not be executed again.
-- Unknown WRITE outcomes require reconciliation before retrying.
-- Compensation is a separate business operation and must not erase original history.
+## ADR-003: Relational Integrity Across Execution Runs
 
-## Consequences
+**Status:** Accepted
 
-Positive:
+### Context
 
-- Efficient branch creation without copying historical events.
-- Immutable and auditable execution history.
-- Clear separation between branch history and external side-effect identity.
-- Foundation for deterministic replay and failure recovery.
+A run can contain multiple branches. A branch must never accidentally reference a parent branch belonging to another run.
 
-Trade-offs:
+### Decision
 
-- More complex history reconstruction.
-- Additional concurrency controls.
-- Potential need for snapshots and materialized projections as execution histories grow.
+Use PostgreSQL foreign keys and composite uniqueness constraints.
 
-## Future implementation considerations
+- `branch_id` is the primary key of the branches table.
+- `UNIQUE(run_id, branch_id)` provides a valid composite foreign-key target.
+- A composite foreign key on `(run_id, parent_branch_id)` ensures that a parent branch belongs to the same run.
+- `run_id` references the `runs` table.
 
-- PostgreSQL recursive CTEs for ancestry traversal.
-- Indexing event IDs, predecessor IDs and branch sequences.
-- Snapshots/materialized projections for faster state reconstruction.
-- Integration tests for concurrent appends and cross-branch idempotency.
+### Consequences
+
+- Cross-run parent references are rejected by PostgreSQL.
+- Referential integrity is enforced at the database layer.
+- Invalid relationships cannot be introduced through an alternative application or direct SQL writer.
+
+---
+
+## ADR-004: Database Constraints for Execution Integrity
+
+**Status:** Accepted
+
+### Context
+
+Application-level validation alone is insufficient because multiple services or direct database clients may write data.
+
+### Decision
+
+Use PostgreSQL constraints to enforce essential data integrity.
+
+Implemented in V001:
+
+- UUID primary key for each run.
+- Automatically generated UUID using `gen_random_uuid()`.
+- NOT NULL constraint on task description.
+- Default run status of `CREATED`.
+- CHECK constraint restricting valid run statuses.
+
+Implemented in V002:
+
+- UUID primary key for each branch.
+- Foreign key linking branches to runs.
+- Composite foreign key for same-run parent relationships.
+- CHECK constraint enforcing root/child branch consistency.
+
+### Consequences
+
+- Invalid data is rejected at the database boundary.
+- Database integrity does not depend solely on Java application validation.
+- Schema changes must be managed through migrations.
+
+---
+
+## Implementation Progress
+
+| Migration | Responsibility                | Status                 |
+| --------- | ----------------------------- | ---------------------- |
+| V001      | Create runs table             | Implemented and tested |
+| V002      | Create branches table         | Implemented and tested |
+| V003      | Create execution_events table | Planned                |
+
+Both V001 and V002 have been committed and pushed to the GitHub repository.
+
+## Pending Design Decisions
+
+The following are intentionally not finalized yet:
+
+- Exact semantics and initialization of `head_event_id`.
+- Event schema and event payload structure.
+- Event ancestry reconstruction strategy.
+- Event append concurrency and
