@@ -1,0 +1,19 @@
+CREATE TABLE runs(
+run_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+
+task_description TEXT NOT NULL,
+
+status VARCHAR(30) NOT NULL DEFAULT 'CREATED' 
+CHECK (status IN
+        	('CREATED'
+		,'RUNNING'
+		,'WAITING_APPROVAL'
+		,'COMPLETED'
+		,'FAILED'
+		,'CANCELLED')),
+
+created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW() 
+);
+
