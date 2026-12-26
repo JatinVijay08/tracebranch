@@ -1,5 +1,11 @@
 # TraceBranch — Architecture Decisions
 
+This document records the architectural decisions governing TraceBranch's execution runtime, database model and reliability guarantees.
+
+Accepted decisions represent the chosen architectural direction. Implementation status is tracked separately.
+
+---
+
 ## ADR-001: Event-Sourced Execution History
 
 **Status:** Accepted
@@ -25,6 +31,7 @@ Use an **append-only event log as the source of truth**.
 - Historical states can be reconstructed.
 - Projections improve read performance but are derived data, not the source of truth.
 - Event ordering, schema evolution, and durable persistence must be handled carefully.
+- Event immutability must be enforced to preserve historical correctness.
 
 ---
 
@@ -68,6 +75,7 @@ A database CHECK constraint enforces this relationship.
 - Branches can develop independent execution futures.
 - Historical reconstruction requires following event ancestry.
 - Event immutability is essential for safe structural sharing.
+- Application-level validation must ensure that a fork event belongs to the ancestry of the specified parent branch.
 
 ---
 
@@ -79,6 +87,8 @@ A database CHECK constraint enforces this relationship.
 
 A run can contain multiple branches. A branch must never accidentally reference a parent branch belonging to another run.
 
+Similarly, execution events must not reference branches or parent events belonging to another run.
+
 ### Decision
 
 Use PostgreSQL foreign keys and composite uniqueness constraints.
@@ -86,13 +96,16 @@ Use PostgreSQL foreign keys and composite uniqueness constraints.
 - `branch_id` is the primary key of the branches table.
 - `UNIQUE(run_id, branch_id)` provides a valid composite foreign-key target.
 - A composite foreign key on `(run_id, parent_branch_id)` ensures that a parent branch belongs to the same run.
-- `run_id` references the `runs` table.
+- `run_id` references the runs table.
+- Execution events reference branches through `(run_id, branch_id)`.
+- Parent events are referenced through `(run_id, parent_event_id)`.
+- Branch fork and head events are referenced through `(run_id, event_id)`.
 
 ### Consequences
 
-- Cross-run parent references are rejected by PostgreSQL.
+- Cross-run branch and event references are rejected by PostgreSQL.
 - Referential integrity is enforced at the database layer.
-- Invalid relationships cannot be introduced through an alternative application or direct SQL writer.
+- Invalid relationships cannot be introduced through an alternative application or direct SQL writer, provided they violate these constraints.
 
 ---
 
@@ -123,29 +136,7 @@ Implemented in V002:
 - Composite foreign key for same-run parent relationships.
 - CHECK constraint enforcing root/child branch consistency.
 
-### Consequences
+Implemented in V003:
 
-- Invalid data is rejected at the database boundary.
-- Database integrity does not depend solely on Java application validation.
-- Schema changes must be managed through migrations.
-
----
-
-## Implementation Progress
-
-| Migration | Responsibility                | Status                 |
-| --------- | ----------------------------- | ---------------------- |
-| V001      | Create runs table             | Implemented and tested |
-| V002      | Create branches table         | Implemented and tested |
-| V003      | Create execution_events table | Planned                |
-
-Both V001 and V002 have been committed and pushed to the GitHub repository.
-
-## Pending Design Decisions
-
-The following are intentionally not finalized yet:
-
-- Exact semantics and initialization of `head_event_id`.
-- Event schema and event payload structure.
-- Event ancestry reconstruction strategy.
-- Event append concurrency and
+- UUID primary key for each execution event.
+- Composite uniqueness on `(run_id, event_id)` for
